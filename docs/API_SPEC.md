@@ -89,6 +89,24 @@ identical to a user; a status code does not.
 | POST | `/api/profiles/{id}/days/{date}/activities` | Add one activity to a day |
 | PUT | `/api/profiles/{id}/activities/{aid}` | Replace one activity |
 | DELETE | `/api/profiles/{id}/activities/{aid}` | Remove one activity |
+| GET | `/api/profiles/{id}/goals` | Goals with their tasks |
+| POST | `/api/profiles/{id}/goals` | Create a goal (optionally with a suggested plan) |
+| GET | `/api/profiles/{id}/goals/{gid}` | One goal |
+| PUT | `/api/profiles/{id}/goals/{gid}` | Update a goal |
+| DELETE | `/api/profiles/{id}/goals/{gid}` | Delete a goal and its tasks |
+| POST | `/api/profiles/{id}/goals/{gid}/suggest` | Replace open suggested tasks with a fresh plan |
+| POST | `/api/profiles/{id}/goals/{gid}/tasks` | Add a task |
+| PUT | `/api/profiles/{id}/tasks/{tid}` | Edit or tick a task (`done_on` is stamped by the server) |
+| DELETE | `/api/profiles/{id}/tasks/{tid}` | Remove a task |
+| GET | `/api/profiles/{id}/today` | Today screen: due, overdue, upcoming, today's check-in |
+| PUT | `/api/profiles/{id}/checkin` | Save today's focus, stress, study minutes and note |
+| POST | `/api/profiles/{id}/moodle/connect` | Connect Moodle (login, token, calendar link or sample) and pull once |
+| POST | `/api/profiles/{id}/moodle/sync` | Pull fresh data from Moodle |
+| GET | `/api/profiles/{id}/moodle` | Deadlines, courses and insights from the last sync |
+| GET | `/api/profiles/{id}/moodle/twin` | The live twin run on this student's Moodle weeks |
+| PUT | `/api/profiles/{id}/moodle/settings` | Planner import and mentor sharing switches |
+| DELETE | `/api/profiles/{id}/moodle` | Disconnect and erase everything fetched from Moodle |
+| GET | `/api/mentor/overview` | Students who share, most in need of a check-in first (`X-Mentor-Code` header) |
 
 ---
 
@@ -521,6 +539,73 @@ activity belonging to somebody else is a `404` and not an edit.
 
 ---
 
+## Moodle and the live twin
+
+Implemented in `api/routes_moodle.py`, over `src/student_twin/moodle/`.
+
+### `POST /api/profiles/{id}/moodle/connect`
+
+```json
+{"method": "password", "site_url": "moodle.college.edu", "username": "...", "password": "..."}
+{"method": "token",    "site_url": "moodle.college.edu", "token": "..."}
+{"method": "ics",      "ics_url": "https://moodle.college.edu/calendar/export_execute.php?..."}
+{"method": "sample"}
+```
+
+`password` is exchanged at `{site}/login/token.php` for a token of the
+`moodle_mobile_app` service and is not stored. The fetch then calls, each step
+independently so one failure does not stop the rest:
+`core_webservice_get_site_info`, `core_enrol_get_users_courses`,
+`mod_assign_get_assignments`, `mod_assign_get_submission_status`,
+`mod_quiz_get_quizzes_by_courses`, `mod_quiz_get_user_attempts`,
+`gradereport_user_get_grade_items`,
+`core_completion_get_activities_completion_status`,
+`core_calendar_get_action_events_by_timesort`. What failed is listed in the
+link's `notes`, and the matching channel is declared unavailable.
+
+Returns the same body as `GET /api/profiles/{id}/moodle`. When planner import is
+on, upcoming deadlines (35 days ahead) become goals with suggested tasks; a
+re-sync updates them, closes those Moodle shows submitted, and never re-creates
+one the student deleted.
+
+### `GET /api/profiles/{id}/moodle`
+
+`{"link": null}` when not connected. Otherwise `link` (never the token or the
+calendar URL), `radar` (`upcoming` within 21 days, `overdue` within 14 days,
+`submitted_early`), `courses` (average, recent, trend, days since activity,
+missed), `insights` (ordered `{level, text}` sentences), `sample`.
+
+### `GET /api/profiles/{id}/moodle/twin`
+
+`ready: false` with a `reason` until there are enough complete weeks. Otherwise:
+`dim_names`, `baseline` and `within_sd` per dimension, `weeks[]` (state per
+dimension with `mean`, `sd`, `deviation` in within-person SDs and `status`; the
+week's `observed` evidence; ranked `drivers`), `forecast[]` (four weeks of
+`q05/q50/q95` per dimension and `p_on_time`), `headline`, `below_streak`,
+`channels` (what was used, with `assumed_loading` where applicable), and
+`assumptions`. The current, incomplete week is never modelled. `503
+no_model_run` if no fitted run exists.
+
+### `GET /api/mentor/overview`
+
+Requires header `X-Mentor-Code` equal to `STUDYTWIN_MENTOR_CODE` (default
+`mentor1234`); otherwise `403 mentor_code`. Lists only profiles with
+`share_with_mentor = 1`, sorted by an attention score: 2 per overdue item, 1
+per course with falling grades, 1 or 2 for engagement below or well below the
+student's usual, or 1 for two or more weeks a little below.
+
+### Moodle errors
+
+| Status | `error` | Cause |
+|---|---|---|
+| 422 | Moodle's `errorcode` (e.g. `invalidlogin`, `invalidtoken`, `enablewsdescription`) | Moodle refused; `hint` says what the student can do instead |
+| 422 | `not_moodle` / `bad_site` / `bad_ics` / `missing` | wrong address, not a calendar, or a field left empty |
+| 502 | `unreachable` / `http_error` | the Moodle site could not be reached or answered with an HTTP error |
+| 404 | `moodle_not_connected` | no Moodle link for this profile |
+| 403 | `mentor_code` | missing or wrong mentor access code |
+
+---
+
 ## Errors
 
 | Status | `error` | Cause |
@@ -574,6 +659,11 @@ Stated plainly, including what is **not** done.
 * **Transport encryption.** Bind to localhost or put a TLS-terminating proxy in
   front. The application does not terminate TLS itself.
 * **Consent enforcement.** `consent` is stored, not enforced.
+* **Moodle tokens at rest.** Stored in plain text in `moodle_links.token`. A
+  token reads the student's Moodle as that student. Encrypt before any shared
+  deployment. The API never returns the token or the calendar URL.
+* **Mentor access code.** A single shared code, with a public default. Set
+  `STUDYTWIN_MENTOR_CODE` anywhere other people can reach the server.
 
 ---
 
@@ -588,3 +678,4 @@ Stated plainly, including what is **not** done.
 | `STUDYTWIN_ALLOW_PROFILES` | `1` | Enable `POST /api/profiles` |
 | `STUDYTWIN_MAX_PAGE_SIZE` | `500` | Hard cap on `limit` |
 | `STUDYTWIN_LOG_LEVEL` | `INFO` | Python logging level |
+| `STUDYTWIN_MENTOR_CODE` | `mentor1234` | Access code for `GET /api/mentor/overview` |

@@ -53,6 +53,7 @@ python scripts/run_prototype.py --out outputs/synthetic
 32. [Worked example: one student end to end](#32-worked-example-one-student-end-to-end)
 33. [Glossary](#33-glossary)
 34. [Future research directions](#34-future-research-directions)
+35. [The live twin on a student's own Moodle](#35-the-live-twin-on-a-students-own-moodle)
 
 ---
 
@@ -1496,6 +1497,57 @@ assumed `C`. **It is not evidence that support helps.**
 14. Streaming ingestion, which would make "synchronization" mean something
     closer to real-time — and would require A-12 to be revisited explicitly
     rather than quietly.
+
+---
+
+## 35. The live twin on a student's own Moodle
+
+`src/student_twin/moodle/twin.py::run_live_twin`
+
+### 35.1 What transfers and what does not
+
+The OULAD run supplies `α`, `Q`, the emission loadings and weights, and the
+dispersions. Those describe *how* a state moves and *how strongly* each channel
+responds to it. They are used unchanged.
+
+Channel **intercepts** do not transfer. A college Moodle logs a small fraction
+of the events the Open University platform does, so an OULAD intercept would
+read every college student as far below normal every week. Each intercept is
+therefore re-anchored to the student's own average:
+
+$$b_{0,c} = \log \bar y_c - w_c^{\mathsf T}\mu_0$$
+
+for counts; for submission, the logit of the student's smoothed on-time rate;
+for scores, the mean logit grade. The personal set point is then estimated from
+the student's own weeks in two passes (empirical Bayes). This is an assumption,
+returned in the payload's `assumptions` list and shown on the page.
+
+### 35.2 Weeks and channels
+
+Moodle items are grouped into Monday-start weeks, at most the last 26. The
+current, incomplete week is never modelled, so a Monday with nothing done yet
+cannot read as a collapse. A channel with too little evidence is declared
+unavailable and contributes no likelihood term; it is never zero-filled.
+Study minutes from check-ins form an extra count channel whose loading is
+copied from page activity (`assumed_loading: true`), switched on after two
+weeks with minutes.
+
+### 35.3 Status, drivers, forecast
+
+Deviation from the set point is expressed in within-person standard deviations:
+`≤ -1` well below, `≤ -0.4` below, `≥ 0.4` above, `≥ 1` well above, otherwise
+around the usual. A run of weeks at `≤ -0.25` is reported as "a little below
+your usual for N weeks". Drivers are the per-channel contributions to the
+week's update (§18), ranked, with the observed value beside the student's
+usual. The forecast simulates 400 particles for four weeks and reads the
+submission emission on each to give a distribution for on-time submission.
+
+### 35.4 Status of the evidence
+
+No college cohort has been used to fit or check this transfer. The live twin's
+numbers are the OULAD model's reading of one student's Moodle record under the
+re-anchoring assumption; validating that assumption on a cohort of college
+students is the first item of further work.
 
 ---
 

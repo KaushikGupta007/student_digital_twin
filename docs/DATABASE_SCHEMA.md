@@ -488,6 +488,42 @@ unanswered rather than as an empty quotation. The non-empty `CHECK` is what keep
 
 ---
 
+### 2.14 `goals` / `tasks` — the planner (migration 004)
+
+Owned by a profile, erased with it. A goal has a `kind` (`exam`, `assignment`,
+`skill`, `habit`), an optional `course` and `deadline`, and a `status`
+(`active`, `done`, `archived`). A task belongs to a goal and carries
+`profile_id` too, so every read is scoped by the owner. `done_on` is stamped by
+the server when a task is ticked and is never accepted from a client; `source`
+is `suggested` for tasks from a plan template, `student` otherwise. Dates are
+ISO strings, checked by `strftime` constraints; absence is `NULL`, never a
+placeholder.
+
+| Index | Serves |
+|---|---|
+| `ix_goals_profile (profile_id, status, deadline)` | a student's active goals by deadline |
+| `ix_tasks_goal (goal_id, seq)` | a goal's tasks in order |
+| `ix_tasks_profile_due (profile_id, due_date)` | the Today screen |
+| `ix_tasks_profile_done (profile_id, done_on)` | completion history |
+
+### 2.15 `moodle_links` / `moodle_items` / `moodle_goal_links` — Moodle (migration 005)
+
+The first data in the database that the student neither typed nor the pipeline
+produced: it is pulled from the student's own Moodle. Owned by a profile and
+erased with it; no `run_id`, because the live twin reads a run's fitted
+parameters but the student's data never becomes part of a run.
+
+| Table | Key | Holds |
+|---|---|---|
+| `moodle_links` | `profile_id` | connection `method` (`token`, `ics`, `sample`), site, **token in plain text**, calendar URL, Moodle user and site names, courses, fetch `notes`, last sync time and error, `import_to_planner`, `share_with_mentor` |
+| `moodle_items` | `(profile_id, item_key)` | one row per fetched thing; `kind` in `assignment`, `quiz`, `event` (deadline fields), `grade` (`grade` as a 0-1 fraction), `activity` (`completed_at`); times in unix seconds |
+| `moodle_goal_links` | `(profile_id, item_key)` | which planner goal a Moodle deadline became; `goal_id` is set `NULL` when the student deletes the goal, which is how a deleted goal stays deleted on re-sync |
+
+Reconnecting replaces the link and clears the items. `ix_moodle_items_kind
+(profile_id, kind, due_at)` serves the deadline radar.
+
+---
+
 ## 3. Indexes
 
 | Index | Table | Why |

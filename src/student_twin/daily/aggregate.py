@@ -31,7 +31,7 @@ on behaviour counts, Bernoulli on submission, Gaussian-on-logit on
 score. A weekly mean of a self-reported 1-5 mood scale has no fitted
 loading, no dispersion parameter and no place in `TwinParameters`.
 Feeding it in would require inventing all three, and an invented loading
-is a fabricated result (CLAUDE.md non-negotiable 1).
+is a fabricated result (see docs/assumptions.md).
 
 The schema already names the correct route. `Channel.LIFESTYLE` /
 `CanonicalType.ACTIVITY_LOG` and `Channel.SELF_REPORT` /

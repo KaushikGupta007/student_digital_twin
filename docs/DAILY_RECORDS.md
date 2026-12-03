@@ -170,7 +170,13 @@ Currently aggregated:
     with n, days recorded, days with content, reflection count.
 
 Currently consumed by the model:
-    NOTHING. Not one field.
+    By the OULAD research pipeline: NOTHING. Not one field.
+    By the live twin (src/student_twin/moodle/twin.py): one field only,
+    the study minutes logged in Today check-ins, summed per week, as an
+    extra count channel. Its loading is ASSUMED (copied from page
+    activity), flagged `assumed_loading`, explained in the UI, and only
+    switched on once two weeks have minutes. Focus, stress, notes and
+    task ticks feed nothing.
 
 Future integration:
     A new adapter, not a shortcut from the aggregation into state/.
@@ -183,7 +189,7 @@ behaviour counts, Bernoulli on submission, Gaussian-on-logit on score. A weekly
 mean of a self-reported 1-5 mood scale has **no fitted loading, no dispersion
 parameter and no place in `TwinParameters`**. Feeding it in would require
 inventing all three, and an invented loading is a fabricated result - the first
-non-negotiable in `CLAUDE.md`.
+rule in `docs/assumptions.md`.
 
 There is also no reason to improvise, because the schema already names the right
 route. `Channel.LIFESTYLE` / `CanonicalType.ACTIVITY_LOG` and

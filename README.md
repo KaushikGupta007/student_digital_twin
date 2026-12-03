@@ -1,403 +1,273 @@
 # StudyTwin
 
-**A context-adaptive student digital twin.** A latent state-space model that
-maintains a persistent, uncertainty-carrying estimate of one student's
-condition, updates it weekly, explains its own movements, and can be run forward
-to generate distributions over possible futures.
+**A student digital twin that runs on your own Moodle coursework.**
 
-> The model is fitted on the Open University Learning Analytics Dataset (OULAD,
-> run `f48bd969`: twin AUC 0.736 vs best baseline 0.676). A student can then
-> **connect their own Moodle account**, and the same model runs on their real
-> coursework. Scenario outputs are model-generated and are **not causal estimates**.
+StudyTwin keeps a running, uncertainty-aware estimate of how a student is doing
+**compared with their own normal**, updates it every week, explains in plain
+language what moved it, and looks a few weeks ahead. Students connect their
+Moodle account; the app turns their deadlines, submissions, grades and activity
+into:
+
+- **Look at this first**: overdue work, deadlines in the next 48 hours, courses
+  where grades are falling, courses not opened in two weeks.
+- **A study plan**: every upcoming Moodle deadline becomes a goal with dated tasks
+  on a Today screen, closed automatically when Moodle shows it submitted.
+- **Live Twin**: a latent state-space model, fitted on 29,814 real student
+  enrolments (OULAD), run on the student's own weeks. Engagement and capability
+  against the student's usual range, the reasons for each week's movement, a
+  four-week forecast, and the chance of meeting the next deadline on time.
+- **Mentor view**: students who opt in appear on a mentor's list, most in need of
+  a check-in first, with the reasons.
+
+| Model result (OULAD, forward-chained, held-out weeks) | AUC |
+|---|---|
+| **StudyTwin state readout** | **0.736** |
+| Gradient boosting on engineered features | 0.676 |
+| Rolling features (logistic) | 0.668 |
+| Last assessment score | 0.663 |
+
+---
+
+## Quick start
+
+Requires **Python 3.11+**.
 
 ```bash
-python -m student_twin.store.migrate                       # create / upgrade the database
-python scripts/ingest_run.py --adapter oulad               # fit the model, store it (once)
-uvicorn student_twin.api.app:app --port 8000               # serve everything
-# → http://127.0.0.1:8000            the product
-# → http://127.0.0.1:8000/#/mentor   the mentor view
-# → http://127.0.0.1:8000/api/docs   the API, explorable
+python -m venv .venv
+.venv\Scripts\python -m pip install -e ".[api,dev]"        # macOS/Linux: .venv/bin/python
+
+.venv\Scripts\python -m student_twin.store.migrate          # create / upgrade the database
+.venv\Scripts\python scripts\ingest_run.py --adapter oulad  # fit the model once (needs OULAD, below)
+.venv\Scripts\python -m uvicorn student_twin.api.app:app --port 8000
 ```
 
-## For students: connect Moodle
+Open <http://127.0.0.1:8000>, click **Create your Twin**, then **Moodle** in the
+sidebar.
 
-Create your Twin, open **Moodle** in the sidebar, and connect in one of four ways:
+No OULAD download? `scripts\ingest_run.py --students 250 --weeks 20` fits the
+model on the built-in synthetic cohort instead, so everything runs; the UI then
+labels every model number as synthetic.
+
+| Address | What |
+|---|---|
+| `http://127.0.0.1:8000` | the app |
+| `http://127.0.0.1:8000/#/mentor` | mentor view (access code, see below) |
+| `http://127.0.0.1:8000/api/docs` | the API, explorable |
+
+---
+
+## Connecting Moodle
 
 | Option | Gets | When to use |
 |---|---|---|
-| Moodle login | everything | your college uses a Moodle username/password |
-| Paste a token | everything | you sign in with Google/Microsoft (Moodle > Preferences > Security keys) |
-| Calendar link | deadlines only | web services are switched off at your college |
-| Sample data | a labelled made-up student | demos |
+| **Moodle login** | everything | your college uses a Moodle username and password |
+| **Paste a token** | everything | you sign in with Google or Microsoft: Moodle > Preferences > Security keys, "Moodle mobile web service" |
+| **Calendar link** | deadlines only | web services are switched off at your college: Calendar > Import or export calendars > Export > Get calendar URL |
+| **Sample data** | a labelled, made-up student | demos and trying it out |
 
-You then get:
+The password goes only to the student's own Moodle, once, to obtain a token, and
+is never stored. StudyTwin uses the same web service and functions as the
+official Moodle mobile app, so it needs no administrator setup. If a step fails
+(for example, completion tracking switched off), the rest still loads, and the
+missing source is shown as unavailable rather than as zero.
 
-- **Look at this first**: overdue work, deadlines in the next 48 h, courses where
-  grades are falling, courses you have not touched in two weeks.
-- **Deadlines in your planner**: each upcoming Moodle deadline becomes a goal with
-  a suggested, dated plan on the Today screen. It is closed automatically when
-  Moodle shows it submitted.
-- **Live Twin**: the fitted model run on your own weeks. Where your engagement
-  and capability are against *your own* normal, why they moved each week, a
-  four-week forecast with honest uncertainty, and the model's chance you meet
-  your next deadline on time.
-- **Mentor view**: if you switch on sharing, a mentor sees a ranked list of who
-  may need a check-in, and why. A flag is a reason to talk, not a verdict.
-
-What transfers from OULAD and what does not: the dynamics and channel
-sensitivities are used as fitted; each channel's baseline level is re-anchored to
-the student's own history, because a college Moodle logs far fewer events than
-the OU platform. See `src/student_twin/moodle/twin.py`.
+**Sync** pulls fresh data. **Disconnect** erases everything fetched from Moodle.
 
 ---
 
-## 1. What it is
+## How it works
 
-Conventional student analytics scores a student against a cohort, recomputes
-that score every week from scratch, and cannot be run forward. StudyTwin asks a
-different question: **how is this student doing relative to their own normal**,
-and where might they go next?
+### 1. The model, learned once from real students
 
-The system is defined by four properties, each with a test it can fail:
+The Open University Learning Analytics Dataset (OULAD) holds weekly activity,
+submissions, scores and withdrawals for 29,814 enrolments across 22 course
+presentations. From it the pipeline learns:
 
-| # | Property | Meaning | Test | Status |
-|---|---|---|---|---|
-| 1 | Persistence | the state carries the whole history; nothing is replayed | T1 | **PASS** — `0.00e+00` |
-| 2 | Synchronization | it updates as observations arrive | structural | implemented |
-| 3 | Generativity | it can be run forward with honest spread | T2 | **PASS** — 88.9% coverage, dispersion 1.63 |
-| 4 | Intervenability | a hypothetical action is a model input, not a doctored observation | T3 | **NOT IMPLEMENTED** |
-| — | Identifiability | the latent dimensions mean something stable | T4 | **NOT IMPLEMENTED** |
+$$z_{t+1} = z_t + \alpha \odot (\theta_i - z_t) + B u_t + \varepsilon_t,\qquad \varepsilon_t \sim \mathcal N(0, Q)$$
 
-Because T4 has never run, the dimension names *engagement* and *capability* are
-**labels of convenience, not validated constructs.**
+- `z_t`: a two-dimensional hidden state per student per week, named
+  *engagement* and *capability*.
+- `α`: how fast a student drifts back toward their own normal `θ_i`.
+- `Q`: how much they naturally wobble week to week.
+- **Emissions**, how each signal relates to the state: negative-binomial counts
+  for activity (pages, files, forums, quizzes), Bernoulli for on-time
+  submission, Gaussian-on-logit for grades.
+- `θ_i`: each student's personal normal, by empirical Bayes with an *estimated*
+  shrinkage constant.
 
-## 2. Why it exists
+### 2. The weekly filter
 
-A capstone research project asking whether a digital twin — a term used loosely
-in education technology — can be given a definition strict enough to fail. Four
-properties, four tests, and a rule that a failing test is a result rather than
-something to tune away.
+Every week has two steps. **Predict**: the estimate drifts toward the student's
+normal and the uncertainty grows. **Update**: the week's evidence pulls the
+estimate toward what best explains it (a Laplace-approximate Bayesian update)
+and the uncertainty shrinks. Last week's answer is this week's starting point;
+history is never replayed (test T1).
 
-Two tests in `tests/test_recovery.py` deliberately **assert current
-limitations**. If somebody improves the model, those tests fail. That is
-intentional: a suite that only ever goes green cannot tell you when a known
-weakness has been fixed.
+### 3. The live twin, on a student's own Moodle
+
+`src/student_twin/moodle/twin.py` groups the student's Moodle items into
+complete weeks (the current, unfinished week is never modelled) and runs the
+same filter with the OULAD-fitted dynamics and sensitivities. One adjustment:
+a college Moodle records far fewer events than the Open University platform, so
+each signal's **baseline level is re-anchored to the student's own average**.
+The rules for how things move transfer; what counts as "a normal amount" comes
+from the student. This is an assumption, and the page lists it.
+
+Each week then gets a status against the student's usual range (around, a
+little below, below, well below, and the same above), the evidence that moved
+it, and how sure the twin is. A four-week forecast runs 400 simulated futures
+and reports the chance of submitting on time.
+
+Study minutes logged in the Today check-in join as an extra signal after two
+weeks. Its weight is assumed (copied from page activity), not fitted, and the
+page says so.
+
+### 4. What the live twin does not claim
+
+- The state is the model's estimate from Moodle activity, **not** a measure of a
+  student's knowledge, intelligence or motivation (test T4 has not been run).
+- The forecast assumes the coming weeks resemble recent ones. It is a pattern,
+  not a promise, and not a causal estimate of any action.
 
 ---
 
-## 3. Architecture
+## Architecture
 
 ```
-adapters ──► pipeline ──► PipelineResult          ← THE MODEL, exactly once
-                              │
-                              ▼   scripts/ingest_run.py
-                       store/ingest.py            ← the ONLY writer of model data
-                              ▼
-                     SQLite (data/studytwin.db)
-                              ▲▼
-   a student's own days ──────┘│                  ← RAW input. Separate tables,
-   api/routes_daily.py         │                    no run_id, no path into a
-                               ▼                    model table.
-                     store/repository.py          ← the ONLY reader
-                              ▼
-                        api/  FastAPI             ← shapes, never estimates
-                              ▼
-                        web/  vanilla JS          ← renders, never computes
+OULAD / synthetic ─► adapters ─► pipeline (fit, filter, evaluate) ─► store/ingest ─┐
+                                                                                   ▼
+Student's Moodle ─► moodle/client + fetch ─► moodle_items ──┐        SQLite (data/studytwin.db)
+                                                            ▼                      │
+                              moodle/twin.py: fitted parameters + student's weeks ◄┘
+                                                            │
+                         api/ (FastAPI)  ◄──────────────────┘   planner, check-ins, mentor
+                                │
+                         web/ (vanilla JS, hand-drawn SVG charts)
 ```
 
-**The one-model rule.** The backend does not fit, filter, simulate or score. It
-stores what the pipeline produced and serves it. If a value is not in a
-`PipelineResult` it does not get a database column, an API field, or a chart.
-
-The daily-record layer is the one thing in the database that a `PipelineResult`
-did not produce, and it is held to the mirror-image rule: it is **raw student
-input**, it carries no `run_id`, and there is no path from it into a model table.
-Weekly summaries over it are computed on read and labelled `derived`. Nothing in
-it is consumed by the model, and `model_input: false` says so on every payload -
-see [`docs/DAILY_RECORDS.md`](docs/DAILY_RECORDS.md) for why, specifically.
-
-When the landing page needed the *uncertainty* of the prediction step, the
-answer was migration `002` adding two columns — not re-implementing
-`P_pred = F P Fᵀ + Q` in JavaScript.
-
----
-
-## 4. Frontend
-
-`web/` — zero dependencies, no build step, no framework. Charts are hand-built
-SVG because every charting library treats uncertainty as an optional overlay you
-can switch off, and here uncertainty **is** geometry: ribbon thickness *is* the
-95% credible interval.
-
-| Screen | Question it answers |
+| Folder | Role |
 |---|---|
-| Landing | What is a digital twin, and why measure against a personal baseline? |
-| Twin Home | Where is this student relative to their own normal? |
-| Timeline | What happened in a given week, and why did the state move? |
-| Deep Dive | What *is* this student's normal? |
-| Future Lab | Where might they go? |
-| Intervention Lab | What if one model input changed? |
-| Model & data | How good is this, and where does it fail? |
-| Create your Twin | 10-step onboarding, honest about having zero observations |
-| Daily journal | What actually happened each day, week by week — and it persists |
+| `src/student_twin/adapters/` | OULAD and synthetic data into one canonical event schema |
+| `src/student_twin/features/` | weekly observations and the self-relative features the baselines use |
+| `src/student_twin/state/` | the model: fitting, emissions, Laplace filter, smoother |
+| `src/student_twin/models/` | withdrawal-hazard readout and the baseline ladder |
+| `src/student_twin/simulation/` | forward simulation and hypothetical scenarios |
+| `src/student_twin/evaluation/` | metrics, leakage controls, capability tests T1-T4 |
+| `src/student_twin/moodle/` | Moodle client, fetch, calendar parser, sample account, live twin |
+| `src/student_twin/planner/` | rule-based study plans for goals |
+| `src/student_twin/daily/` | daily records and check-ins |
+| `src/student_twin/store/` | SQLite migrations, ingest, repository |
+| `src/student_twin/api/` | FastAPI routes |
+| `web/` | the frontend: no framework, no build step |
 
-**Visual grammar, applied everywhere:**
+**Design rules kept in code**
 
-| Encoding | Meaning |
+- The model runs in exactly one place. The API stores and shapes results; it
+  never re-implements the maths in JavaScript.
+- Every model-derived row carries a `run_id`, so every number traces back to a
+  seed, a configuration and a code version.
+- Missing data is absent, never zero: a channel a dataset or a student lacks has
+  no rows, so nothing can draw it as a zero.
+- Student data hangs off a profile and is erased with it.
+
+---
+
+## Validation
+
+| Check | Result |
 |---|---|
-| solid + ink | observed |
-| dashed + hatched | model-generated |
-| dashed amber | the student's own baseline θ |
-| teal / coral | above / below θ — **direction, not verdict** |
-| thickness | the 95% credible interval |
+| Twin vs baselines on OULAD | twin 0.736 AUC; best baseline 0.676 |
+| Leakage: shuffle student identities | AUC collapses to 0.384, so no leakage |
+| T1 sufficiency: carried state equals full replay | **pass** (difference 0.00e+00) |
+| T2 generativity: forecast spread matches reality | **pass** on OULAD (coverage 89.6%, dispersion 1.80); **fails** on the synthetic fixture (2.29) |
+| Ground-truth recovery (synthetic) | personal normal recovered at r = 0.935 (engagement), 0.663 (capability) |
+| T3 intervention stability, T4 identifiability | not implemented |
 
-There is deliberately no green/red "good/bad" language. A student below their
-own normal is a fact, not a failure.
-
-**Offline fallback.** If the API is unreachable the frontend falls back to
-`web/data.js`, a frozen export of a real run, and shows a non-dismissible banner
-saying so. It never renders a placeholder number.
-
-**The Daily journal has no fallback, deliberately.** A write that "succeeds" into
-`localStorage` while the server is down is exactly the failure that screen exists
-to remove — the student closes the tab believing their week is saved. So it
-reports the failure, keeps everything typed in the form, and renders nothing it
-did not receive.
-
----
-
-## 5. Backend
-
-FastAPI over SQLite, no ORM. 27 routes under `/api`, all documented at
-`/api/docs` (generated from the same pydantic models the responses are validated
-against, so it cannot drift).
-
-Sixteen of them serve model output and are read-only. The other eleven are the
-daily-record layer, the only part of the API a student writes to, kept in its own
-module so "what can this application change" is answerable by opening one file.
-
-Full reference: [`docs/API_SPEC.md`](docs/API_SPEC.md).
-Never done backend work? Start with
-[`docs/BACKEND_EXPLAINED.md`](docs/BACKEND_EXPLAINED.md), which assumes nothing.
-
----
-
-## 6. Database
-
-SQLite, single file, 23 tables. Three invariants:
-
-1. **Every model-derived row carries `run_id`.** A number without a run has no
-   seed, no model version and no code revision, so it is unreproducible and
-   therefore not a result. `ON DELETE CASCADE` throughout.
-2. **Long format over wide**, so an adapter that lacks a channel has *no rows*
-   for it rather than zeros — preserving the distinction `CoverageManifest`
-   exists to enforce. The daily tables follow the same rule: a metric a student
-   did not record has no row, so nothing can render it as a zero.
-3. **Raw student input carries no `run_id` and hangs off a person, not a run.**
-   The four `day_*` tables belong to a `profile`. They survive a re-ingest, they
-   are erased by the same `DELETE` that erases the person, and no foreign key
-   connects them to anything the model produced.
-
-Full reference: [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md),
-[`docs/DAILY_RECORDS.md`](docs/DAILY_RECORDS.md).
-
----
-
-## 7. The model
-
-$$z_{t+1} = z_t + \alpha \odot (\theta_i - z_t) + B u_t + C d_t + \varepsilon_t$$
-
-Two latent dimensions (three maximum, validated in code). Negative-binomial
-counts, Bernoulli submission, Gaussian-on-logit score. Laplace-approximate
-Gaussian filter — Newton to the posterior mode, `−H⁻¹` as covariance. Personal
-set point by empirical Bayes with an **estimated** shrinkage constant.
-Discrete-time hazard readout on a person-period risk set with censoring.
-
-Complete treatment, with every formula tied to the file that implements it:
+Full treatment, with every formula tied to the file that implements it:
 [`docs/STUDYTWIN_ML_TECHNICAL_REPORT.md`](docs/STUDYTWIN_ML_TECHNICAL_REPORT.md).
 
 ---
 
-## 8. Running locally
+## Known limitations
 
-**Prerequisites:** Python 3.13 (`py -3.13`). The bare `python` on PATH may be
-3.11 and lacks scikit-learn.
-
-```bash
-py -3.13 -m venv .venv
-.venv\Scripts\python -m pip install -e ".[dev,dashboard]"
-.venv\Scripts\python -m pip install fastapi uvicorn httpx
-```
-
-```bash
-# 1. database
-.venv\Scripts\python -m student_twin.store.migrate
-
-# 2. run the model and persist it   (~30 s)
-.venv\Scripts\python scripts\ingest_run.py --students 250 --weeks 20
-
-# 3. serve the API and the frontend together
-.venv\Scripts\python -m uvicorn student_twin.api.app:app --port 8000
-```
-
-Open <http://127.0.0.1:8000>.
-
-**Frontend only, no backend:** serve `web/` on any static server. The offline
-snapshot is used and the UI labels it as such.
+1. **The OULAD-to-Moodle transfer is an assumption.** Dynamics fitted on Open
+   University students are applied to college students, with levels re-anchored
+   per student. It has not yet been validated on a cohort of college students;
+   that is the next step.
+2. **Level-driven.** Shuffling week order costs only about 7% of the twin's lift
+   over chance on OULAD: it mostly reads *where* a student is, less *how they are
+   moving*.
+3. **Scenario effects are assumed.** The "what if" sensitivities in the
+   research screens are declared, not fitted; their outputs are not causal.
+4. **T3 and T4 are not implemented**, so the dimension names are labels, not
+   validated constructs.
+5. **No user accounts.** A profile is identified by an id kept in the browser.
+   Moodle tokens are stored in plain text in SQLite. Run it on your own machine,
+   or add authentication and encrypt tokens before any public deployment.
+6. **No fairness or subgroup analysis** yet.
 
 ---
 
-## 9. Environment variables
+## Configuration
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `STUDYTWIN_DB` | `data/studytwin.db` | SQLite path |
+| `STUDYTWIN_MENTOR_CODE` | `mentor1234` | access code for the mentor view; **change it** anywhere others can reach |
 | `STUDYTWIN_WEB_DIR` | `web/` | static frontend directory |
 | `STUDYTWIN_SERVE_WEB` | `1` | serve the frontend from the API process |
 | `STUDYTWIN_CORS_ORIGINS` | localhost 8777 + 8000 | comma-separated; never `*` |
-| `STUDYTWIN_ALLOW_PROFILES` | `1` | enable `POST /api/profiles` |
+| `STUDYTWIN_ALLOW_PROFILES` | `1` | allow creating profiles |
 | `STUDYTWIN_MAX_PAGE_SIZE` | `500` | hard cap on `limit` |
 | `STUDYTWIN_LOG_LEVEL` | `INFO` | logging level |
 
-No secret, credential or connection string is hard-coded anywhere.
+---
+
+## Data
+
+**OULAD** is not included. Download it from the Open University
+(<https://analyse.kmi.open.ac.uk/open_dataset>) into `data/raw/oulad/`, as
+described in [`data/README.md`](data/README.md). If the files are missing, the
+OULAD adapter raises an error; it never falls back to synthetic data.
+
+**Synthetic** data is generated from a known process. It exists to test whether
+the estimator recovers what it should, so its numbers describe the estimator,
+never students.
 
 ---
 
-## 10. Tests
+## Tests
 
 ```bash
-.venv\Scripts\python -m pytest              # everything
-.venv\Scripts\python -m pytest tests/test_store.py tests/test_api.py -v
-.venv\Scripts\python -m pytest tests/test_recovery.py -v
+.venv\Scripts\python -m pytest
 ```
 
 | File | Covers |
 |---|---|
-| `test_schema.py` | canonical schema, coverage manifest |
-| `test_adapters.py` | adapter contracts; OULAD raises rather than falling back |
-| `test_features.py` | tier-1 features, at-risk truncation |
+| `test_moodle.py` | Moodle client, fetch, calendar parsing, live twin, planner import, mentor view |
+| `test_planner.py`, `test_api_goals.py` | study plans, goals, tasks, check-ins |
+| `test_daily.py`, `test_api_daily.py` | daily records, week arithmetic, student isolation |
 | `test_state.py` | filter, predict/update, smoother |
-| `test_recovery.py` | ground-truth recovery **and asserted limitations** |
+| `test_recovery.py` | ground-truth recovery and asserted known limitations |
 | `test_prediction_and_simulation.py` | forward simulation, T1, T2 |
-| `test_readout_regimes.py` | hazard under different signal regimes |
-| `test_store.py` | migrations, constraints, ingest atomicity, cascades |
-| `test_api.py` | routes, contract shape, errors, honesty guarantees |
-| `test_daily.py` | daily storage, week arithmetic, aggregation, student isolation |
-| `test_api_daily.py` | daily routes, validation, isolation, no-fabrication guarantees |
+| `test_readout_regimes.py` | hazard readout under different signal regimes |
+| `test_schema.py`, `test_adapters.py`, `test_features.py` | data contracts and features |
+| `test_store.py`, `test_api.py` | migrations, constraints, cascades, routes, errors |
+
+Two tests in `test_recovery.py` deliberately assert current limitations, so they
+fail when someone fixes one.
 
 ---
 
-## 11. Loading data
-
-**Synthetic** (default) — generated from a known process, which is the only
-reason validation is possible at all.
-
-**OULAD** — download to `data/raw/oulad/` per `data/README.md`, then:
-
-```bash
-.venv\Scripts\python scripts\ingest_run.py --adapter oulad
-```
-
-If the files are absent the adapter **raises**. It never silently falls back to
-synthetic data.
-
-**⚠️ OULAD has never been run.** Four adapter defects remain unfixed: the `'?'`
-missing-value sentinel; 3,538 students colliding on `student_id` across
-presentations; negative `date_unregistration`; and the unmapped `ouelluminate`
-activity type.
-
----
-
-## 12. Known limitations
-
-Ranked by how much each should change what you say about the system.
-
-1. **Never run on real data.** Every number describes an estimator's behaviour
-   on data generated from a known process.
-2. **`C` is assumed, not fitted.** No intervention exists in any dataset here.
-   Scenario differences are properties of a declared sensitivity matrix and are
-   **not causal evidence**.
-3. **T4 has not run** — the dimension names are conventions.
-4. **T3 has not run** — the intervention mechanism works; its stability is untested.
-5. **Intervals are over-confident.** Nominal 95% covers **72.7%** (engagement).
-   Parameter and transfer uncertainty are not modelled at all.
-6. **Level dominates trajectory.** Trajectory share 0.364 — "MIXED".
-7. **The two-stage fit inflates α and Q.** Fitted α = [0.79, 0.28] vs true
-   [0.35, 0.18]. EM is implemented and disabled by default.
-8. **The twin loses on calibration.** Its ECE (0.0151) is worse than three of
-   four baselines. That row is in the product UI.
-9. **No confidence intervals on any metric.** 26 events is a small sample.
-10. **No fairness or subgroup analysis.**
-11. **No authentication.** Acceptable only while all model data is synthetic; a
-    hard blocker before any real cohort is ingested. Daily records raise the
-    stakes: they are a real person's own account of their life, kept in a
-    database anyone who can reach the port can read given a profile id. Profile
-    isolation is enforced on every route and asserted by tests, but a uuid is
-    not a credential — binding to localhost is the actual boundary until
-    authentication exists.
-12. **Daily records feed no model.** They are persisted, aggregated into weekly
-    summaries and displayed. Consuming them properly means a new adapter that
-    declares the `lifestyle` and `self_report` channels available and is
-    refitted (A-07); inventing an emission loading for a self-reported scale
-    would be a fabricated result. Stated in the payload as `model_input: false`.
-
----
-
-## 13. Synthetic vs real data
-
-| | Synthetic | OULAD |
-|---|---|---|
-| Status | every result here | **NEVER RUN** |
-| Ground truth for `z` | yes | impossible — no such column exists |
-| Students | 150–250 | 28,785 unique |
-| Withdrawal rate | ~4% | 31.2% |
-| What results mean | describe the **estimator** | would describe **students** |
-
-The provenance flag travels with the run: `model_runs.synthetic` → API
-`provenance.synthetic` → a mandatory chip in the UI. It cannot be dropped
-without a test failing.
-
----
-
-## 14. Research status
-
-**Prototype 1.** Runs end to end on the synthetic fixture. T1 and T2 pass; T3
-and T4 are unimplemented. The most important open question is raising the
-trajectory share — the twin is still substantially a level detector, which is
-Gate 1 weakness 1.
-
-`docs/assumptions.md` is normative for anything the code does (A-01 … A-17,
-plus ten forbidden claims). Where this README and that document disagree, that
-document wins.
-
----
-
-## 15. Documentation
+## Documentation
 
 | Document | For |
 |---|---|
-| [`STUDYTWIN_ML_TECHNICAL_REPORT.md`](docs/STUDYTWIN_ML_TECHNICAL_REPORT.md) | the complete model: maths, validation, limits |
-| [`DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md) | every table, key, index and constraint |
+| [`STUDYTWIN_ML_TECHNICAL_REPORT.md`](docs/STUDYTWIN_ML_TECHNICAL_REPORT.md) | the complete model: maths, validation, limits, the live twin |
 | [`API_SPEC.md`](docs/API_SPEC.md) | every route, error and security control |
-| [`DAILY_RECORDS.md`](docs/DAILY_RECORDS.md) | the daily layer: raw vs derived vs model, and why it feeds no model |
-| [`DATA_CONTRACT.md`](docs/DATA_CONTRACT.md) | exactly what the frontend receives |
-| [`BACKEND_EXPLAINED.md`](docs/BACKEND_EXPLAINED.md) | backend from zero, no assumed knowledge |
-| [`COPILOT_BACKEND_IMPLEMENTATION_PROMPT.md`](docs/COPILOT_BACKEND_IMPLEMENTATION_PROMPT.md) | a spec another agent can implement from |
+| [`DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md) | every table, key, index and constraint |
+| [`DAILY_RECORDS.md`](docs/DAILY_RECORDS.md) | daily records and check-ins, and what feeds the model |
+| [`DATA_CONTRACT.md`](docs/DATA_CONTRACT.md) | what the frontend receives |
+| [`BACKEND_EXPLAINED.md`](docs/BACKEND_EXPLAINED.md) | the backend from zero, no assumed knowledge |
 | [`architecture.md`](docs/architecture.md) | design decisions, including rejected dependencies |
-| [`assumptions.md`](docs/assumptions.md) | **normative.** A-01 … A-17 and the forbidden claims |
-
----
-
-## 16. Forbidden claims
-
-Reproduced from `docs/assumptions.md` because they matter more than anything
-else in this file:
-
-* Never claim a causal intervention effect. `C` is assumed (A-08).
-* Never call the replay real-time. It is retrospective and weekly (A-12).
-* Never call digital traces physiological or multimodal sensing. Permanently out
-  of scope.
-* Never claim the latent state is the student's real knowledge or motivation.
-  T4 has not run (A-06).
-* Never report a synthetic number as a finding about students.
-* Never fabricate a result. If OULAD is absent, the adapter raises.
+| [`assumptions.md`](docs/assumptions.md) | every modelling assumption, and the claims the project never makes |

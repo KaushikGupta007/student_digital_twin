@@ -11,7 +11,7 @@ spellings of "studying" inside a week, and every aggregate over it then
 means nothing. The cost is that adding a category is a migration; that
 cost is correct, because adding one changes what a weekly summary counts.
 
-Source files in this project are ASCII (see CLAUDE.md), so the human
+Source files in this project are ASCII, so the human
 labels here avoid typographic punctuation.
 """
 
