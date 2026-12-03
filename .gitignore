@@ -45,3 +45,7 @@ Thumbs.db
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local only: capstone report working folder and server logs
+report_docs/
+uvicorn_*.log
