@@ -285,7 +285,7 @@
     panel.appendChild(el("div", { class: "panel-body" }, [chartHost, readout]));
     paintReadout(null);
     panel.appendChild(el("div", { class: "note warn" }, [icon("alert", 16),
-      el("div", { html: "<b>Known limitation.</b> Nominal 95% intervals cover about 81% of " +
+      el("div", { html: "<b>Known limitation.</b> Nominal 95% intervals cover about 82-85% of " +
         "true states in synthetic validation, so this band is narrower than it should be. " +
         "Parameter and transfer uncertainty are not estimated at all." })]));
     v.appendChild(panel);
